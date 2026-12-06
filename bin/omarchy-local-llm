@@ -1,0 +1,1105 @@
+#!/usr/bin/env bash
+# omarchy-local-llm — unified local LLM server manager for Omarchy Shell.
+#
+# Usage:
+#   omarchy-local-llm <list|status|start|stop|toggle|open|logs|config|init|validate|doctor|upgrade> [args]
+#   omarchy-local-llm engine <list|add|edit|remove> ...
+#   omarchy-local-llm model  <list|add|edit|remove> ...
+#
+# Configuration lives in:
+#   ${OMARCHY_LOCAL_LLM_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-local-llm/config.json}
+# Falls back to <plugin>/defaults/config.json until initialized.
+#
+# Enforces one active local LLM server at a time and keeps runtime state in an
+# owner-only directory under $XDG_RUNTIME_DIR.
+
+set -u
+
+plugin_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+user_config="${OMARCHY_LOCAL_LLM_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-local-llm/config.json}"
+bundled_config="$plugin_dir/defaults/config.json"
+
+state_dir="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omarchy-local-llm"
+state_base="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-local-llm"
+pid_file="$state_dir/server.pid"
+pgid_file="$state_dir/server.pgid"
+id_file="$state_dir/server.id"
+engine_file="$state_dir/server.engine"
+bin_file="$state_dir/server.bin"
+host_file="$state_dir/server.host"
+port_file="$state_dir/server.port"
+exit_file="$state_dir/server.exit"
+
+log() { printf 'omarchy-local-llm: %s\n' "$*" >&2; }
+
+require_jq() {
+  command -v jq >/dev/null 2>&1 || { log "error: jq is required"; exit 1; }
+}
+
+valid_id() {
+  local id=${1:-}
+  [[ -n $id && $id =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && $id != *".."* ]]
+}
+
+expand_tilde() {
+  local p=${1:-}
+  printf '%s\n' "${p/#\~/$HOME}"
+}
+
+config_file() {
+  if [[ -f $user_config ]]; then printf '%s\n' "$user_config"
+  elif [[ -f $bundled_config ]]; then printf '%s\n' "$bundled_config"
+  else return 1; fi
+}
+
+config_source() {
+  [[ -f $user_config ]] && printf 'user\n' || printf 'bundled\n'
+}
+
+ensure_dirs() {
+  mkdir -p "$state_dir" "$state_base" 2>/dev/null || return 1
+  chmod 700 "$state_dir" "$state_base" 2>/dev/null || true
+}
+
+ensure_user_config() {
+  require_jq
+  if [[ ! -f $user_config ]]; then
+    mkdir -p "$(dirname "$user_config")"
+    chmod 700 "$(dirname "$user_config")" 2>/dev/null || true
+    if [[ -f $bundled_config ]]; then
+      cp "$bundled_config" "$user_config"
+    else
+      printf '{"schemaVersion":1,"defaultIcon":"generic","engines":{},"models":[]}\n' > "$user_config"
+    fi
+    chmod 600 "$user_config" 2>/dev/null || true
+  fi
+}
+
+write_config_atomically() {
+  local tmp
+  tmp=$(mktemp "$(dirname "$user_config")/.config.json.XXXXXX") || return 1
+  chmod 600 "$tmp" 2>/dev/null || true
+  if jq . > "$tmp"; then
+    mv -f "$tmp" "$user_config"
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+# --- runtime state ----------------------------------------------------------
+
+read_state() {
+  local f="$state_dir/$1"
+  [[ -r $f ]] && { cat "$f"; printf '\n'; }
+}
+
+write_state() { printf '%s\n' "$2" > "$state_dir/$1"; }
+
+clear_state() {
+  rm -f "$pid_file" "$pgid_file" "$id_file" "$engine_file" "$bin_file" "$host_file" "$port_file" "$exit_file"
+}
+
+pid_alive() { [[ -n ${1:-} && $1 =~ ^[0-9]+$ ]] && [[ -d /proc/$1 ]]; }
+
+pid_owned_by_me() {
+  local pid=$1
+  pid_alive "$pid" || return 1
+  [[ "$(id -u)" == "$(stat -c %u "/proc/$pid" 2>/dev/null)" ]]
+}
+
+pid_cmdline() {
+  local pid=$1 a out=""
+  pid_owned_by_me "$pid" || return 1
+  while IFS= read -r -d '' a; do
+    out+="${out:+ }$a"
+  done < "/proc/$pid/cmdline" 2>/dev/null || return 1
+  [[ -n $out ]] || return 1
+  printf '%s\n' "$out"
+}
+
+pid_matches_bin_or_engine() {
+  local pid=$1 bin=${2:-} engine_id=${3:-} cmdline cfg pat
+  cmdline=$(pid_cmdline "$pid") || return 1
+
+  if [[ -n $bin ]]; then
+    local tok
+    for tok in $cmdline; do
+      [[ ${tok##*/} == "$bin" ]] && return 0
+    done
+  fi
+
+  if [[ -n $engine_id ]] && cfg=$(config_file 2>/dev/null); then
+    while IFS= read -r pat; do
+      [[ -n $pat && $cmdline == *"$pat"* ]] && return 0
+    done < <(jq -r --arg e "$engine_id" '.engines[$e].processMatch[]? // empty' "$cfg" 2>/dev/null)
+  fi
+
+  return 1
+}
+
+port_open() {
+  local host=${1:-127.0.0.1} port=${2:-0}
+  [[ $port =~ ^[0-9]+$ ]] || return 1
+  (( port > 0 )) || return 1
+  [[ $host == "0.0.0.0" ]] && host=127.0.0.1
+  (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null || return 1
+  exec 3>&- 3<&- 2>/dev/null || true
+  return 0
+}
+
+http_health() {
+  local host=$1 port=$2 line code
+  [[ $host == "0.0.0.0" ]] && host=127.0.0.1
+  exec 3<>"/dev/tcp/$host/$port" 2>/dev/null || return 2
+  printf 'GET /health HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n\r\n' "$host" >&3
+  IFS= read -r -t 2 line <&3 || { exec 3>&- 3<&- 2>/dev/null; return 2; }
+  exec 3>&- 3<&- 2>/dev/null || true
+  code=${line#* }
+  code=${code%% *}
+  [[ $code =~ ^[0-9]+$ ]] || return 2
+  (( code >= 200 && code < 500 )) && return 0
+  return 1
+}
+
+pid_on_port() {
+  local port=${1:-0} pid
+  [[ $port =~ ^[0-9]+$ ]] && (( port > 0 )) || return 1
+  command -v ss >/dev/null 2>&1 || return 1
+  pid=$(ss -ltnpH "sport = :$port" 2>/dev/null \
+    | grep -oE 'pid=[0-9]+' | head -n 1 | cut -d= -f2)
+  [[ -n $pid && $pid =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "$pid"
+}
+
+# Detect an externally started model server listening on its configured port.
+# Prints: id<TAB>engine<TAB>pid<TAB>host<TAB>port
+detect_external_running() {
+  local cfg row id eng host port cmd0 bin pid cmdline pat matched
+  cfg=$(config_file 2>/dev/null) || return 1
+
+  while IFS=$'\t' read -r id eng host port cmd0; do
+    [[ -n $id && $port =~ ^[0-9]+$ ]] && (( port > 0 )) || continue
+    pid=$(pid_on_port "$port" || true)
+    [[ -n $pid ]] || continue
+    cmdline=$(pid_cmdline "$pid" || true)
+    [[ -n $cmdline ]] || continue
+
+    matched=0
+    bin="${cmd0##*/}"
+    if [[ -n $bin ]]; then
+      local tok
+      for tok in $cmdline; do
+        if [[ ${tok##*/} == "$bin" ]]; then matched=1; break; fi
+      done
+    fi
+    if (( matched == 0 )) && [[ -n $eng ]]; then
+      while IFS= read -r pat; do
+        if [[ -n $pat && $cmdline == *"$pat"* ]]; then matched=1; break; fi
+      done < <(jq -r --arg e "$eng" '.engines[$e].processMatch[]? // empty' "$cfg" 2>/dev/null)
+    fi
+
+    if (( matched == 1 )); then
+      printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$eng" "$pid" "$host" "$port"
+      return 0
+    fi
+  done < <(jq -r '.models[] | [(.id // ""), (.engine // ""), (.host // "127.0.0.1"), ((.port // 0) | tostring), (.command[0] // "")] | @tsv' "$cfg" 2>/dev/null)
+
+  return 1
+}
+
+# Resolve active server state across managed state and external detection.
+# Outputs JSON object describing active runtime snapshot.
+resolve_runtime() {
+  local cfg st="stopped" id="" name="" eng="" eng_name="" icon="" def_icon="generic"
+  local pid="" host="127.0.0.1" port=0 url="" external=false
+  local lastid="" exitc="" err=""
+
+  cfg=$(config_file 2>/dev/null || true)
+  if [[ -n $cfg ]]; then
+    def_icon=$(jq -r '.defaultIcon // "generic"' "$cfg" 2>/dev/null || echo "generic")
+  fi
+
+  lastid=$(read_state server.id) || lastid=""
+  exitc=$(read_state server.exit) || exitc=""
+  pid=$(read_state server.pid) || pid=""
+
+  if [[ -n $pid ]] && pid_owned_by_me "$pid"; then
+    local stored_bin stored_eng
+    stored_bin=$(read_state server.bin) || stored_bin=""
+    stored_eng=$(read_state server.engine) || stored_eng=""
+    if pid_matches_bin_or_engine "$pid" "$stored_bin" "$stored_eng"; then
+      id=$lastid
+      eng=$stored_eng
+      host=$(read_state server.host); [[ -n $host ]] || host="127.0.0.1"
+      port=$(read_state server.port); [[ -n $port ]] || port=0
+      if [[ ! $port =~ ^[0-9]+$ ]] || (( port == 0 )); then
+        st="running"
+      elif ! port_open "$host" "$port"; then
+        st="starting"
+      else
+        http_health "$host" "$port"
+        case $? in
+          1) st="starting" ;;
+          *) st="running" ;;
+        esac
+      fi
+    else
+      pid=""
+    fi
+  else
+    pid=""
+  fi
+
+  if [[ $st == "stopped" ]]; then
+    local ext
+    if ext=$(detect_external_running); then
+      IFS=$'\t' read -r id eng pid host port <<<"$ext"
+      st="running"
+      external=true
+    fi
+  fi
+
+  if [[ -n $lastid && -n $exitc && $exitc != "0" ]]; then
+    err=$(error_for_log "$state_base/$lastid.log" || true)
+  fi
+
+  if [[ -n $id && -n $cfg ]]; then
+    local meta
+    meta=$(jq -r --arg id "$id" --arg eng "$eng" '
+      (.models[] | select(.id == $id)) as $m |
+      ($m.engine // $eng) as $e |
+      [
+        ($m.name // $id),
+        $e,
+        (.engines[$e].name // $e),
+        ($m.icon // .engines[$e].icon // "generic")
+      ] | @tsv
+    ' "$cfg" 2>/dev/null | head -n 1 || true)
+    if [[ -n $meta ]]; then
+      IFS=$'\t' read -r name eng eng_name icon <<<"$meta"
+    fi
+  fi
+  [[ -n $name ]] || name=$id
+  [[ -n $eng_name ]] || eng_name=$eng
+  [[ -n $icon ]] || icon=$def_icon
+
+  if [[ $st != "stopped" && $port =~ ^[0-9]+$ ]] && (( port > 0 )); then
+    url="http://$host:$port"
+  fi
+
+  jq -nc \
+    --arg st "$st" \
+    --arg id "$id" \
+    --arg name "$name" \
+    --arg eng "$eng" \
+    --arg eng_name "$eng_name" \
+    --arg icon "$icon" \
+    --arg def_icon "$def_icon" \
+    --arg host "$host" \
+    --arg url "$url" \
+    --arg lastid "$lastid" \
+    --arg exitc "$exitc" \
+    --arg err "$err" \
+    --argjson pid "${pid:-null}" \
+    --argjson port "${port:-0}" \
+    --argjson external "$external" '
+    {
+      state: $st,
+      id: (if $id == "" then null else $id end),
+      name: (if $id == "" then null else $name end),
+      engine: (if $id == "" then null else $eng end),
+      engineName: (if $id == "" then null else $eng_name end),
+      icon: (if $id == "" then $def_icon else $icon end),
+      defaultIcon: $def_icon,
+      pid: $pid,
+      host: $host,
+      port: $port,
+      url: (if $url == "" then null else $url end),
+      external: $external,
+      lastId: (if $lastid == "" then null else $lastid end),
+      lastExit: (if ($exitc | test("^-?[0-9]+$")) then ($exitc | tonumber) else null end),
+      error: (if ($st == "stopped" and ($exitc | length) > 0 and $exitc != "0") then $err else null end)
+    }'
+}
+
+error_for_log() {
+  local log_path=$1 line=""
+  [[ -r $log_path ]] || return 1
+  line=$(grep -aiE 'out of memory|cudamalloc|failed to allocate|no space|not enough' "$log_path" 2>/dev/null | tail -n 1)
+  [[ -n $line ]] || line=$(grep -aiE 'error|failed|cannot|unable|exiting' "$log_path" 2>/dev/null | tail -n 1)
+  [[ -n $line ]] || line=$(grep -av '^[[:space:]]*$' "$log_path" 2>/dev/null | tail -n 1)
+  [[ -n $line ]] || return 1
+  line=$(printf '%s' "$line" | sed -E 's/^[0-9]+([.][0-9]+)+[[:space:]]+//; s/[[:space:]]+/ /g')
+  printf '%s\n' "${line:0:160}"
+}
+
+# --- server lifecycle -------------------------------------------------------
+
+list_models() {
+  require_jq
+  local cfg rt st cur active_eng active_eng_name active_icon def_icon lastid exitc err
+  cfg=$(config_file) || { log "no config found"; return 1; }
+  jq -e . "$cfg" >/dev/null 2>&1 || { log "config is not valid JSON: $cfg"; return 1; }
+  rt=$(resolve_runtime)
+  st=$(jq -r '.state' <<<"$rt")
+  cur=$(jq -r '.id // ""' <<<"$rt")
+  active_eng=$(jq -r '.engine // ""' <<<"$rt")
+  active_eng_name=$(jq -r '.engineName // ""' <<<"$rt")
+  active_icon=$(jq -r '.icon // "generic"' <<<"$rt")
+  def_icon=$(jq -r '.defaultIcon // "generic"' <<<"$rt")
+  lastid=$(jq -r '.lastId // ""' <<<"$rt")
+  exitc=$(jq -r '.lastExit // ""' <<<"$rt")
+  err=$(jq -r '.error // ""' <<<"$rt")
+  local ext
+  ext=$(jq -r '.external' <<<"$rt")
+
+  if (( json )); then
+    jq -c \
+      --arg cfg "$cfg" \
+      --arg src "$(config_source)" \
+      --arg user "$user_config" \
+      --arg st "$st" \
+      --arg cur "$cur" \
+      --arg aeng "$active_eng" \
+      --arg aeng_name "$active_eng_name" \
+      --arg aicon "$active_icon" \
+      --arg dicon "$def_icon" \
+      --arg lastid "$lastid" \
+      --arg exitc "$exitc" \
+      --arg err "$err" \
+      --argjson ext "$ext" '
+      . as $root |
+      {
+        config: $cfg,
+        configSource: $src,
+        userConfig: $user,
+        state: $st,
+        current: (if $cur == "" then null else $cur end),
+        activeEngine: (if $aeng == "" then null else $aeng end),
+        activeEngineName: (if $aeng_name == "" then null else $aeng_name end),
+        activeIcon: $aicon,
+        defaultIcon: $dicon,
+        engines: ($root.engines // {}),
+        models: [
+          ($root.models // [])[] |
+          (.engine // "") as $e |
+          (($root.engines // {})[$e] // {}) as $eng |
+          {
+            id,
+            name: (.name // .id),
+            engine: $e,
+            engineName: ($eng.name // $e),
+            icon: (.icon // $eng.icon // "generic"),
+            host: (.host // "127.0.0.1"),
+            port: (.port // 0),
+            state: (if .id == $cur then $st else "stopped" end),
+            active: (.id == $cur and $st != "stopped"),
+            external: (.id == $cur and $ext),
+            failed: (.id == $lastid and $st == "stopped" and ($exitc | length) > 0 and $exitc != "0"),
+            error: (if (.id == $lastid and $st == "stopped" and ($exitc | length) > 0 and $exitc != "0") then $err else "" end)
+          }
+        ]
+      }' "$cfg"
+  else
+    jq -r --arg cur "$cur" --arg st "$st" --arg lastid "$lastid" --arg exitc "$exitc" '
+      . as $root |
+      ($root.models // [])[] |
+      (.engine // "") as $e |
+      (($root.engines // {})[$e].name // $e) as $en |
+      "\(if (.id == $cur and $st != "stopped") then "●" elif (.id == $lastid and $st == "stopped" and $exitc != "0") then "✖" else "○" end) \(.id)\t\($en)\t\(.name // .id)\t\(.host // "127.0.0.1"):\(.port // 0)"' "$cfg"
+  fi
+}
+
+status_cmd() {
+  require_jq
+  local rt st id url
+  rt=$(resolve_runtime)
+  st=$(jq -r '.state' <<<"$rt")
+  id=$(jq -r '.id // ""' <<<"$rt")
+  url=$(jq -r '.url // ""' <<<"$rt")
+
+  if (( json )); then
+    printf '%s\n' "$rt"
+  else
+    local eng_name
+    eng_name=$(jq -r '.engineName // ""' <<<"$rt")
+    printf '%s%s%s%s\n' "$st" "${eng_name:+ [$eng_name]}" "${id:+ $id}" "${url:+ $url}"
+  fi
+
+  [[ $st != "stopped" ]]
+}
+
+stop_pid_gracefully() {
+  local pid=$1 pgid=${2:-} bin=${3:-} eng=${4:-} port=${5:-0}
+  pid_owned_by_me "$pid" || return 0
+  if ! pid_matches_bin_or_engine "$pid" "$bin" "$eng"; then
+    log "warning: pid $pid does not match expected engine '$eng'; skipping signal"
+    return 1
+  fi
+
+  [[ -n $pgid ]] || pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+  log "stopping (pid=$pid${pgid:+, pgid=$pgid})"
+  if [[ -n $pgid && $pgid =~ ^[0-9]+$ && $pgid != "$$" && $pgid != "$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')" ]]; then
+    kill -TERM -- "-$pgid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  else
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
+
+  local i
+  for i in $(seq 1 100); do
+    if ! pid_alive "$pid"; then
+      if [[ ! $port =~ ^[0-9]+$ ]] || (( port == 0 )) || ! port_open "127.0.0.1" "$port"; then
+        break
+      fi
+    fi
+    sleep 0.1
+  done
+
+  if pid_alive "$pid"; then
+    log "did not exit on SIGTERM; sending SIGKILL"
+    if [[ -n $pgid && $pgid =~ ^[0-9]+$ && $pgid != "$$" && $pgid != "$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')" ]]; then
+      kill -KILL -- "-$pgid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    else
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+    sleep 0.2
+  fi
+  return 0
+}
+
+stop_server() {
+  require_jq
+  local target_id=${1:-} rt st cur pid pgid bin eng port ext
+  rt=$(resolve_runtime)
+  st=$(jq -r '.state' <<<"$rt")
+  cur=$(jq -r '.id // ""' <<<"$rt")
+  pid=$(jq -r '.pid // ""' <<<"$rt")
+  eng=$(jq -r '.engine // ""' <<<"$rt")
+  port=$(jq -r '.port // 0' <<<"$rt")
+  ext=$(jq -r '.external' <<<"$rt")
+
+  if [[ -n $target_id && -n $cur && $cur != "$target_id" ]]; then
+    log "model '$target_id' is not running (active: '$cur')"
+    return 0
+  fi
+
+  if [[ $st == "stopped" || -z $pid ]]; then
+    clear_state
+    log "not running"
+    return 0
+  fi
+
+  if [[ $ext == "true" ]]; then
+    stop_pid_gracefully "$pid" "" "" "$eng" "$port" || true
+  else
+    pgid=$(read_state server.pgid) || pgid=""
+    bin=$(read_state server.bin) || bin=""
+    stop_pid_gracefully "$pid" "$pgid" "$bin" "$eng" "$port" || true
+  fi
+
+  clear_state
+  return 0
+}
+
+start_model() {
+  require_jq
+  local id=$1 cfg m
+  [[ -n $id ]] || { log "start needs a model id"; return 2; }
+  valid_id "$id" || { log "invalid model id: $id"; return 2; }
+
+  cfg=$(config_file) || { log "no config found"; return 1; }
+  m=$(jq -e --arg id "$id" '.models[] | select(.id == $id)' "$cfg" 2>/dev/null) || {
+    log "unknown model: $id"
+    return 1
+  }
+
+  local rt st cur
+  rt=$(resolve_runtime)
+  st=$(jq -r '.state' <<<"$rt")
+  cur=$(jq -r '.id // ""' <<<"$rt")
+  if [[ $st != "stopped" ]]; then
+    if [[ $cur == "$id" ]]; then
+      log "already $st ($id)"
+      return 0
+    fi
+    log "stopping current model ($cur) before starting $id"
+    stop_server
+  fi
+
+  ensure_dirs || { log "error: cannot create state directory"; return 1; }
+
+  local host port eng cwd bin log_file
+  host=$(jq -r '.host // "127.0.0.1"' <<<"$m")
+  port=$(jq -r '.port // 0' <<<"$m")
+  eng=$(jq -r '.engine // ""' <<<"$m")
+  cwd=$(expand_tilde "$(jq -r '.cwd // ""' <<<"$m")")
+
+  local -a cmd=()
+  while IFS= read -r line; do cmd+=("$line"); done < <(jq -r '.command[]' <<<"$m")
+  (( ${#cmd[@]} > 0 )) || { log "model '$id' has no command[]"; return 1; }
+
+  cmd[0]=$(expand_tilde "${cmd[0]}")
+  bin="${cmd[0]##*/}"
+
+  if [[ -n $cwd ]]; then
+    [[ -d $cwd ]] || { log "error: cwd '$cwd' does not exist"; return 1; }
+  fi
+
+  if [[ ${cmd[0]} == */* ]]; then
+    local resolved_cmd="${cmd[0]}"
+    [[ $resolved_cmd != /* && -n $cwd ]] && resolved_cmd="$cwd/$resolved_cmd"
+    [[ -x $resolved_cmd ]] || { log "error: executable '$resolved_cmd' not found or not executable"; return 127; }
+  else
+    command -v "${cmd[0]}" >/dev/null 2>&1 || { log "error: '${cmd[0]}' not found in PATH"; return 127; }
+  fi
+
+  # Per-model environment, exported only for the detached child process.
+  local -a env_args=()
+  local pair
+  while IFS= read -r pair; do
+    [[ -n $pair ]] && env_args+=("$pair")
+  done < <(jq -r '.env // {} | to_entries[] | "\(.key)=\(.value)"' <<<"$m")
+
+  clear_state
+  write_state server.id "$id"
+  write_state server.engine "$eng"
+  write_state server.bin "$bin"
+  write_state server.host "$host"
+  write_state server.port "$port"
+
+  log_file="$state_base/$id.log"
+  : > "$log_file"
+  chmod 600 "$log_file" 2>/dev/null || true
+
+  # New session => its own process group, so stop can signal the whole tree.
+  setsid --fork bash -c '
+    pid_file=$1; pgid_file=$2; exit_file=$3; workdir=$4
+    shift 4
+    echo $$ > "$pid_file"
+    echo $$ > "$pgid_file"
+    if [[ -n $workdir ]]; then
+      cd "$workdir" || exit 1
+    fi
+    "$@"
+    rc=$?
+    printf "%s\n" "$rc" > "$exit_file" 2>/dev/null || true
+    exit "$rc"
+  ' omarchy-local-llm "$pid_file" "$pgid_file" "$exit_file" "$cwd" \
+    env "${env_args[@]}" "${cmd[@]}" >>"$log_file" 2>&1 </dev/null &
+
+  local i pid="" rc=""
+  for i in $(seq 1 300); do
+    pid=$(read_state server.pid) || pid=""
+    rc=$(read_state server.exit) || rc=""
+    if [[ -n $rc ]]; then
+      log "error: '$id' exited with code $rc"
+      error_for_log "$log_file" >&2 || true
+      return 1
+    fi
+    if [[ -n $pid ]] && (( port > 0 )) && port_open "$host" "$port"; then break; fi
+    if [[ -n $pid ]] && (( port == 0 )) && (( i >= 5 )); then break; fi
+    sleep 0.1
+  done
+
+  log "starting '$id'${pid:+ (pid=$pid)} -> http://$host:$port"
+  log "log: $log_file"
+  return 0
+}
+
+toggle_model() {
+  require_jq
+  local id=$1 rt st cur
+  [[ -n $id ]] || { log "toggle needs a model id"; return 2; }
+  rt=$(resolve_runtime)
+  st=$(jq -r '.state' <<<"$rt")
+  cur=$(jq -r '.id // ""' <<<"$rt")
+  if [[ $st != "stopped" && $cur == "$id" ]]; then
+    stop_server "$id"
+  else
+    start_model "$id"
+  fi
+}
+
+open_url() {
+  require_jq
+  local id=${1:-} rt host="" port=0 url=""
+  if [[ -z $id ]]; then
+    rt=$(resolve_runtime)
+    host=$(jq -r '.host // "127.0.0.1"' <<<"$rt")
+    port=$(jq -r '.port // 0' <<<"$rt")
+  else
+    local cfg
+    cfg=$(config_file) || return 1
+    host=$(jq -r --arg id "$id" '.models[] | select(.id == $id) | (.host // "127.0.0.1")' "$cfg" | head -n 1)
+    port=$(jq -r --arg id "$id" '.models[] | select(.id == $id) | (.port // 0)' "$cfg" | head -n 1)
+  fi
+  [[ -n $host ]] || host="127.0.0.1"
+  [[ $port =~ ^[0-9]+$ ]] && (( port > 0 )) || port=8082
+  url="http://$host:$port"
+  if command -v xdg-open >/dev/null 2>&1; then
+    ( xdg-open "$url" >/dev/null 2>&1 & )
+    log "opened $url"
+    return 0
+  fi
+  log "xdg-open not found; open $url manually"
+  return 1
+}
+
+logs_cmd() {
+  require_jq
+  local id=${1:-}
+  if [[ -z $id ]]; then
+    id=$(resolve_runtime | jq -r '.id // ""')
+  fi
+  [[ -n $id ]] || { log "no model given and nothing running"; return 1; }
+  printf '%s\n' "$state_base/$id.log"
+}
+
+config_cmd() {
+  printf '%s\n' "$(config_file)" || true
+  printf 'source: %s\n' "$(config_source)" >&2
+}
+
+init_config() {
+  if [[ -f $user_config ]]; then
+    log "config already exists: $user_config"
+    return 0
+  fi
+  ensure_user_config
+  log "created $user_config"
+}
+
+validate_config() {
+  require_jq
+  local cfg
+  cfg=$(config_file) || { log "no config found"; return 1; }
+  jq -e . "$cfg" >/dev/null 2>&1 || { log "invalid JSON: $cfg"; return 1; }
+  jq -e '.schemaVersion == 1' "$cfg" >/dev/null \
+    || { log "invalid: .schemaVersion must be 1"; return 1; }
+  jq -e '(.engines | type) == "object"' "$cfg" >/dev/null \
+    || { log "invalid: .engines must be an object"; return 1; }
+  jq -e '(.models | type) == "array"' "$cfg" >/dev/null \
+    || { log "invalid: .models must be an array"; return 1; }
+  jq -e '
+    .engines as $engs |
+    all(.models[];
+      (.engine // "") as $e |
+      ((.id | type) == "string")
+      and (.id | test("^[A-Za-z0-9][A-Za-z0-9._-]*$"))
+      and ((.engine | type) == "string")
+      and ($engs | has($e))
+      and ((.command | type) == "array")
+      and ((.command | length) > 0)
+    )
+  ' "$cfg" >/dev/null || {
+    log "invalid: every model needs valid id, existing engine, and non-empty command[]"
+    return 1
+  }
+  log "ok: $cfg"
+}
+
+# --- engine & model CRUD ----------------------------------------------------
+
+engine_version_str() {
+  local cfg=$1 eng=$2 line=""
+  local -a vcmd=()
+  while IFS= read -r line; do vcmd+=("$line"); done < <(jq -r --arg e "$eng" '.engines[$e].versionCommand[]? // empty' "$cfg" 2>/dev/null)
+  (( ${#vcmd[@]} > 0 )) || return 1
+  vcmd[0]=$(expand_tilde "${vcmd[0]}")
+  if [[ ${vcmd[0]} == */* ]]; then
+    [[ -x ${vcmd[0]} ]] || return 1
+  else
+    command -v "${vcmd[0]}" >/dev/null 2>&1 || return 1
+  fi
+  timeout 2s "${vcmd[@]}" 2>&1 | head -n 1 | tr -d '\r'
+}
+
+engine_cmd() {
+  require_jq
+  local sub=${1:-list}
+  shift || true
+  case "$sub" in
+    list)
+      local cfg eid ename eicon has_upd ver items="[]"
+      cfg=$(config_file) || { log "no config found"; return 1; }
+      while IFS=$'\t' read -r eid ename eicon has_upd; do
+        ver=$(engine_version_str "$cfg" "$eid" || true)
+        if (( json )); then
+          items=$(jq -c --arg id "$eid" --arg name "$ename" --arg icon "$eicon" \
+            --arg ver "$ver" --argjson hu "$has_upd" \
+            '. + [{id:$id, name:$name, icon:$icon, hasUpdate:$hu, version:(if $ver=="" then null else $ver end)}]' <<<"$items")
+        else
+          printf '%s\t%s\ticon=%s\tupdate=%s\t%s\n' "$eid" "$ename" "$eicon" "$has_upd" "${ver:-not detected}"
+        fi
+      done < <(jq -r '.engines | to_entries[] | [.key, (.value.name // .key), (.value.icon // "generic"), (((.value.updateCommand // []) | length > 0) | tostring)] | @tsv' "$cfg")
+      (( json )) && printf '%s\n' "$items"
+      ;;
+    add|edit)
+      local eid=${1:-}; shift || true
+      valid_id "$eid" || { log "invalid engine id: ${eid:-<empty>}"; return 2; }
+      local name="" icon="" match_json="[]" ver_json="" upd_json=""
+      local -a matches=()
+      while (( $# > 0 )); do
+        case "$1" in
+          --name) name=${2:-}; shift 2 ;;
+          --icon) icon=${2:-}; shift 2 ;;
+          --match) matches+=("${2:-}"); shift 2 ;;
+          --version-cmd) ver_json=${2:-}; shift 2 ;;
+          --update-cmd) upd_json=${2:-}; shift 2 ;;
+          *) log "unknown option for engine $sub: $1"; return 2 ;;
+        esac
+      done
+      ensure_user_config
+      local exists
+      exists=$(jq -r --arg id "$eid" '.engines | has($id)' "$user_config")
+      if [[ $sub == "add" && $exists == "true" ]]; then
+        log "engine '$eid' already exists (use: engine edit $eid)"
+        return 1
+      fi
+      if [[ $sub == "edit" && $exists != "true" ]]; then
+        log "engine '$eid' not found"
+        return 1
+      fi
+      if (( ${#matches[@]} > 0 )); then
+        match_json=$(printf '%s\n' "${matches[@]}" | jq -R . | jq -s .)
+      fi
+      [[ -n $ver_json ]] && ! jq -e 'type == "array"' <<<"$ver_json" >/dev/null 2>&1 && { log "--version-cmd must be a JSON array"; return 2; }
+      [[ -n $upd_json ]] && ! jq -e 'type == "array"' <<<"$upd_json" >/dev/null 2>&1 && { log "--update-cmd must be a JSON array"; return 2; }
+
+      jq --arg id "$eid" \
+         --arg name "$name" \
+         --arg icon "$icon" \
+         --argjson matches "$match_json" \
+         --argjson has_matches "$( (( ${#matches[@]} > 0 )) && echo true || echo false )" \
+         --arg ver_raw "$ver_json" \
+         --arg upd_raw "$upd_json" '
+        .engines[$id] = (
+          (.engines[$id] // {name: $id, icon: "generic", processMatch: [], versionCommand: [], updateCommand: []})
+          | if $name != "" then .name = $name else . end
+          | if $icon != "" then .icon = $icon else . end
+          | if $has_matches then .processMatch = $matches else . end
+          | if $ver_raw != "" then .versionCommand = ($ver_raw | fromjson) else . end
+          | if $upd_raw != "" then .updateCommand = ($upd_raw | fromjson) else . end
+        )
+      ' "$user_config" | write_config_atomically
+      log "$sub engine '$eid' in $user_config"
+      ;;
+    remove|rm)
+      local eid=${1:-} force=0
+      shift || true
+      [[ ${1:-} == "--force" ]] && force=1
+      valid_id "$eid" || { log "invalid engine id: ${eid:-<empty>}"; return 2; }
+      ensure_user_config
+      local refs
+      refs=$(jq -r --arg id "$eid" '[.models[] | select(.engine == $id) | .id] | join(", ")' "$user_config")
+      if [[ -n $refs && $force == 0 ]]; then
+        log "engine '$eid' is referenced by models: $refs (pass --force to remove anyway)"
+        return 1
+      fi
+      jq --arg id "$eid" 'del(.engines[$id])' "$user_config" | write_config_atomically
+      log "removed engine '$eid' from $user_config"
+      ;;
+    *)
+      log "unknown engine subcommand: $sub (use list|add|edit|remove)"
+      return 2
+      ;;
+  esac
+}
+
+model_cmd() {
+  require_jq
+  local sub=${1:-list}
+  shift || true
+  case "$sub" in
+    list)
+      list_models
+      ;;
+    add|edit)
+      local mid=${1:-}; shift || true
+      valid_id "$mid" || { log "invalid model id: ${mid:-<empty>}"; return 2; }
+      local name="" engine="" host="" port="" cwd="" set_cwd=0
+      local -a cmd=()
+      while (( $# > 0 )); do
+        case "$1" in
+          --name) name=${2:-}; shift 2 ;;
+          --engine) engine=${2:-}; shift 2 ;;
+          --host) host=${2:-}; shift 2 ;;
+          --port) port=${2:-}; shift 2 ;;
+          --cwd) cwd=${2:-}; set_cwd=1; shift 2 ;;
+          --) shift; cmd=("$@"); break ;;
+          *) log "unknown option for model $sub: $1"; return 2 ;;
+        esac
+      done
+      ensure_user_config
+      local exists
+      exists=$(jq -r --arg id "$mid" 'any(.models[]; .id == $id)' "$user_config")
+      if [[ $sub == "add" ]]; then
+        [[ $exists == "true" ]] && { log "model '$mid' already exists (use: model edit $mid)"; return 1; }
+        [[ -n $engine ]] || { log "model add requires --engine <id>"; return 2; }
+        (( ${#cmd[@]} > 0 )) || { log "model add requires command after --"; return 2; }
+      else
+        [[ $exists == "true" ]] || { log "model '$mid' not found"; return 1; }
+      fi
+      if [[ -n $engine ]]; then
+        jq -e --arg e "$engine" '.engines | has($e)' "$user_config" >/dev/null 2>&1 \
+          || { log "unknown engine '$engine'; add it first with: omarchy-local-llm engine add $engine"; return 1; }
+      fi
+      if [[ -n $port && ! $port =~ ^[0-9]+$ ]]; then
+        log "--port must be an integer"
+        return 2
+      fi
+      local cmd_json="[]"
+      if (( ${#cmd[@]} > 0 )); then
+        cmd_json=$(printf '%s\n' "${cmd[@]}" | jq -R . | jq -s .)
+      fi
+      if [[ $sub == "add" ]]; then
+        jq --arg id "$mid" \
+           --arg name "${name:-$mid}" \
+           --arg engine "$engine" \
+           --arg host "${host:-127.0.0.1}" \
+           --argjson port "${port:-8082}" \
+           --arg cwd "$cwd" \
+           --argjson cmd "$cmd_json" '
+          .models += [{
+            id: $id,
+            name: $name,
+            engine: $engine,
+            host: $host,
+            port: $port,
+            cwd: $cwd,
+            command: $cmd,
+            env: {}
+          }]
+        ' "$user_config" | write_config_atomically
+      else
+        jq --arg id "$mid" \
+           --arg name "$name" \
+           --arg engine "$engine" \
+           --arg host "$host" \
+           --arg port "$port" \
+           --arg cwd "$cwd" \
+           --argjson set_cwd "$( (( set_cwd )) && echo true || echo false )" \
+           --argjson cmd "$cmd_json" \
+           --argjson has_cmd "$( (( ${#cmd[@]} > 0 )) && echo true || echo false )" '
+          .models |= map(
+            if .id == $id then
+              (if $name != "" then .name = $name else . end)
+              | (if $engine != "" then .engine = $engine else . end)
+              | (if $host != "" then .host = $host else . end)
+              | (if $port != "" then .port = ($port | tonumber) else . end)
+              | (if $set_cwd then .cwd = $cwd else . end)
+              | (if $has_cmd then .command = $cmd else . end)
+            else . end
+          )
+        ' "$user_config" | write_config_atomically
+      fi
+      log "$sub model '$mid' in $user_config"
+      ;;
+    remove|rm)
+      local mid=${1:-}
+      valid_id "$mid" || { log "invalid model id: ${mid:-<empty>}"; return 2; }
+      ensure_user_config
+      jq --arg id "$mid" '.models |= map(select(.id != $id))' "$user_config" | write_config_atomically
+      log "removed model '$mid' from $user_config"
+      ;;
+    *)
+      log "unknown model subcommand: $sub (use list|add|edit|remove)"
+      return 2
+      ;;
+  esac
+}
+
+# --- engine updates & diagnostics -------------------------------------------
+
+upgrade_cmd() {
+  require_jq
+  local target=${1:-all} cfg eid cur_eng rt
+  cfg=$(config_file) || { log "no config found"; return 1; }
+
+  local -a targets=()
+  if [[ $target == "all" ]]; then
+    while IFS= read -r eid; do
+      [[ -n $eid ]] && targets+=("$eid")
+    done < <(jq -r '.engines | keys[]' "$cfg")
+  else
+    jq -e --arg e "$target" '.engines | has($e)' "$cfg" >/dev/null 2>&1 \
+      || { log "unknown engine: $target"; return 1; }
+    targets=("$target")
+  fi
+
+  rt=$(resolve_runtime)
+  cur_eng=$(jq -r '.engine // ""' <<<"$rt")
+
+  local updated=0
+  for eid in "${targets[@]}"; do
+    local -a ucmd=()
+    local line
+    while IFS= read -r line; do ucmd+=("$line"); done < <(jq -r --arg e "$eid" '.engines[$e].updateCommand[]? // empty' "$cfg")
+    if (( ${#ucmd[@]} == 0 )); then
+      if [[ $target != "all" ]]; then
+        log "no updateCommand configured for '$eid' in $cfg"
+        return 1
+      fi
+      printf 'skip %s (no updateCommand configured)\n' "$eid"
+      continue
+    fi
+    ucmd[0]=$(expand_tilde "${ucmd[0]}")
+    if [[ ${ucmd[0]} == */* ]]; then
+      [[ -x ${ucmd[0]} ]] || { log "error: update executable '${ucmd[0]}' not found or not executable"; return 1; }
+    else
+      command -v "${ucmd[0]}" >/dev/null 2>&1 || { log "error: '${ucmd[0]}' not found in PATH"; return 1; }
+    fi
+
+    if [[ $cur_eng == "$eid" ]]; then
+      log "stopping active '$eid' server before upgrade"
+      stop_server
+      cur_eng=""
+    fi
+
+    local before after
+    before=$(engine_version_str "$cfg" "$eid" || echo "unknown")
+    printf '==> Upgrading %s (current: %s)\n' "$eid" "$before"
+    "${ucmd[@]}"
+    after=$(engine_version_str "$cfg" "$eid" || echo "unknown")
+    printf '==> Upgraded %s (now: %s)\n' "$eid" "$after"
+    updated=$((updated + 1))
+  done
+
+  if (( updated == 0 )); then
+    log "no engines had an updateCommand configured"
+  fi
+}
+
+doctor_cmd() {
+  require_jq
+  local cfg gpu_vendor="cpu" gpu_name="CPU only" gpu_vram_mib=0 ram_total_mib=0 ram_avail_mib=0
+  cfg=$(config_file 2>/dev/null || true)
+
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    local nline
+    nline=$(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null | head -n 1 || true)
+    if [[ -n $nline ]]; then
+      gpu_vendor="nvidia"
+      gpu_name=${nline%%,*}
+      gpu_vram_mib=$(printf '%s' "${nline##*,}" | tr -dc '0-9')
+      [[ -n $gpu_vram_mib ]] || gpu_vram_mib=0
+    fi
+  elif command -v rocm-smi >/dev/null 2>&1; then
+    gpu_vendor="amd"
+    gpu_name=$(rocm-smi --showproductname 2>/dev/null | awk -F: '/Card Series|Card Model/ {print $2; exit}' | xargs || echo "AMD GPU")
+  elif command -v lspci >/dev/null 2>&1; then
+    local pci
+    pci=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | head -n 1 || true)
+    if [[ -n $pci ]]; then
+      gpu_name=${pci#*: }
+      if [[ ${pci,,} == *amd* || ${pci,,} == *radeon* ]]; then gpu_vendor="amd"
+      elif [[ ${pci,,} == *intel* ]]; then gpu_vendor="intel"
+      elif [[ ${pci,,} == *nvidia* ]]; then gpu_vendor="nvidia"
+      fi
+    fi
+  fi
+
+  if command -v free >/dev/null 2>&1; then
+    read -r ram_total_mib ram_avail_mib < <(free -m | awk '/^Mem:/ {print $2, $7}')
+  fi
+
+  local has_jq=false has_ss=false has_setsid=false has_xdg=false
+  command -v jq >/dev/null 2>&1 && has_jq=true
+  command -v ss >/dev/null 2>&1 && has_ss=true
+  command -v setsid >/dev/null 2>&1 && has_setsid=true
+  command -v xdg-open >/dev/null 2>&1 && has_xdg=true
+
+  local engines_json="{}"
+  if [[ -n $cfg ]]; then
+    local eid ename ver
+    while IFS=$'\t' read -r eid ename; do
+      ver=$(engine_version_str "$cfg" "$eid" || true)
+      engines_json=$(jq -c --arg id "$eid" --arg name "$ename" --arg ver "$ver" \
+        '. + {($id): {name:$name, version:(if $ver=="" then null else $ver end)}}' <<<"$engines_json")
+    done < <(jq -r '.engines | to_entries[] | [.key, (.value.name // .key)] | @tsv' "$cfg" 2>/dev/null)
+  fi
+
+  if (( json )); then
+    jq -nc \
+      --arg gpu_vendor "$gpu_vendor" \
+      --arg gpu_name "$gpu_name" \
+      --argjson gpu_vram_mib "${gpu_vram_mib:-0}" \
+      --argjson ram_total_mib "${ram_total_mib:-0}" \
+      --argjson ram_avail_mib "${ram_avail_mib:-0}" \
+      --arg cfg "${cfg:-}" \
+      --arg src "$(config_source)" \
+      --argjson jq_ok "$has_jq" \
+      --argjson ss_ok "$has_ss" \
+      --argjson setsid_ok "$has_setsid" \
+      --argjson xdg_ok "$has_xdg" \
+      --argjson engines "$engines_json" '
+      {
+        gpu: {vendor: $gpu_vendor, name: $gpu_name, vramMiB: $gpu_vram_mib},
+        memory: {totalMiB: $ram_total_mib, availableMiB: $ram_avail_mib},
+        dependencies: {jq: $jq_ok, ss: $ss_ok, setsid: $setsid_ok, "xdg-open": $xdg_ok},
+        config: {path: (if $cfg == "" then null else $cfg end), source: $src},
+        engines: $engines
+      }'
+  else
+    printf 'Hardware:\n'
+    printf '  GPU:    %s (%s, %s MiB VRAM)\n' "$gpu_name" "$gpu_vendor" "${gpu_vram_mib:-0}"
+    printf '  RAM:    %s MiB total (%s MiB available)\n' "${ram_total_mib:-0}" "${ram_avail_mib:-0}"
+    printf 'Dependencies:\n'
+    printf '  jq=%s ss=%s setsid=%s xdg-open=%s\n' "$has_jq" "$has_ss" "$has_setsid" "$has_xdg"
+    printf 'Config:   %s (%s)\n' "${cfg:-none}" "$(config_source)"
+    printf 'Engines:\n'
+    jq -r 'to_entries[] | "  \(.key) (\(.value.name)): \(.value.version // "not detected")"' <<<"$engines_json"
+  fi
+}
+
+usage() {
+  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# Parse global --json flag anywhere in args except after `--`
+declare -a args=()
+json=0
+after_sep=0
+for a in "$@"; do
+  if (( after_sep )); then
+    args+=("$a")
+  elif [[ $a == "--" ]]; then
+    after_sep=1
+    args+=("$a")
+  elif [[ $a == "--json" ]]; then
+    json=1
+  else
+    args+=("$a")
+  fi
+done
+set -- "${args[@]+"${args[@]}"}"
+
+verb=${1:-}
+shift || true
+
+case "$verb" in
+  list|models) list_models ;;
+  status)      status_cmd ;;
+  start)       start_model "${1:-}" ;;
+  stop)        stop_server "${1:-}" ;;
+  toggle)      toggle_model "${1:-}" ;;
+  open)        open_url "${1:-}" ;;
+  logs)        logs_cmd "${1:-}" ;;
+  config|path) config_cmd ;;
+  init)        init_config ;;
+  validate)    validate_config ;;
+  engine)      engine_cmd "$@" ;;
+  model)       model_cmd "$@" ;;
+  upgrade)     upgrade_cmd "${1:-all}" ;;
+  doctor)      doctor_cmd ;;
+  help|-h|--help|"")
+    usage
+    [[ -z $verb ]] && exit 2 || exit 0
+    ;;
+  *)
+    log "unknown command: $verb"
+    usage >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,14 @@
+# Local secrets and personal config backups
+.env
+.env.*
+*.secret
+*.key
+*.pem
+config.local.json
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+.DS_Store
+node_modules/

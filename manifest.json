@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "id": "devmercenario.local-llm",
+  "name": "Local LLM",
+  "version": "1.0.0",
+  "author": "devmercenario",
+  "license": "MIT",
+  "homepage": "https://github.com/devmercenario/omarchy-local-llm",
+  "description": "Manage and switch local LLM servers (llama.cpp, Basalt, Strata, or custom tools) from one Omarchy bar dropdown.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Local LLM",
+    "description": "Multi-engine local LLM dropdown: shows each tool's icon, enforces one active server at a time, and displays the running tool on the bar.",
+    "category": "AI",
+    "aliases": ["llm", "ai", "llama", "llamacpp", "basalt", "strata", "qwen", "inkling"],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 4,
+      "idleOpacity": 0.35,
+      "defaultIcon": "generic",
+      "glyph": ""
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 2,
+        "max": 300,
+        "step": 1,
+        "defaultValue": 4
+      },
+      {
+        "key": "idleOpacity",
+        "type": "number",
+        "label": "Idle icon opacity",
+        "description": "Opacity of the bar icon while no local LLM server is running.",
+        "defaultValue": 0.35
+      },
+      {
+        "key": "defaultIcon",
+        "type": "enum",
+        "label": "Idle icon",
+        "options": ["generic", "llama", "basalt", "strata"],
+        "description": "Icon shown on the bar while no server is active.",
+        "defaultValue": "generic"
+      },
+      {
+        "key": "glyph",
+        "type": "string",
+        "label": "Glyph override",
+        "description": "Optional Nerd Font glyph to use instead of the dynamic engine SVG icons.",
+        "defaultValue": ""
+      }
+    ]
+  }
+}
